@@ -93,7 +93,7 @@ func getExternalNetworkInterfaceDevice(
 
 	switch netIf := obj.(type) {
 	case *netopv1alpha1.NetworkInterface:
-		return getNetOPNetworkInterfaceDevice(vmCtx, vimClient, netIf, clusterMoRef, interfaceSpec)
+		return getNetOPNetworkInterfaceDevice(vmCtx, vimClient, netIf, clusterMoRef, interfaceSpec, false)
 	case *ncpv1alpha1.VirtualNetworkInterface:
 		return getNCPNetworkInterfaceDevice(vmCtx, vimClient, clusterMoRef, netIf, interfaceSpec)
 	case *vpcv1alpha1.SubnetPort:

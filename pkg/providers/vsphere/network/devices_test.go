@@ -65,12 +65,15 @@ var _ = Describe("CreateVirtualEthernetCard", Label(testlabels.VCSim), func() {
 	JustBeforeEach(func() {
 		ctx = suite.NewTestContextForVCSim(testConfig)
 
-		if useBogusBacking {
+		switch {
+		case dev.PendingPlacement:
+			// A pending device has no backing.
+		case useBogusBacking:
 			dev.Backing = object.NewNetwork(ctx.VCClient.Client, vimtypes.ManagedObjectReference{
 				Type:  "Network",
 				Value: "does-not-exist",
 			})
-		} else {
+		default:
 			dev.Backing = ctx.GetNetwork(0).Backing
 		}
 
@@ -130,6 +133,33 @@ var _ = Describe("CreateVirtualEthernetCard", Label(testlabels.VCSim), func() {
 			Expect(ethCardDev).To(BeNil())
 		})
 	})
+
+	When("Device is pending placement", func() {
+		BeforeEach(func() {
+			dev.PendingPlacement = true
+			dev.NetworkID = ""
+			dev.ExternalID = ""
+		})
+
+		It("creates a card without a backing", func() {
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ethCardDev).To(BeAssignableToTypeOf(&vimtypes.VirtualVmxnet3{}))
+			Expect(ethCard().Backing).To(BeNil())
+			Expect(ethCard().MacAddress).To(Equal(macAddress))
+			Expect(network.IsPendingEthCard(ethCardDev)).To(BeTrue())
+		})
+	})
+
+	It("is not a pending card when it has a backing", func() {
+		Expect(err).ToNot(HaveOccurred())
+		Expect(network.IsPendingEthCard(ethCardDev)).To(BeFalse())
+	})
+})
+
+var _ = Describe("IsPendingEthCard", func() {
+	It("returns false for a device that is not an Ethernet card", func() {
+		Expect(network.IsPendingEthCard(&vimtypes.VirtualDisk{})).To(BeFalse())
+	})
 })
 
 var _ = Describe("UpdateVMClassEthCardFromDevice", Label(testlabels.VCSim), func() {
@@ -169,12 +199,15 @@ var _ = Describe("UpdateVMClassEthCardFromDevice", Label(testlabels.VCSim), func
 	JustBeforeEach(func() {
 		ctx = suite.NewTestContextForVCSim(testConfig)
 
-		if useBogusBacking {
+		switch {
+		case dev.PendingPlacement:
+			// A pending device has no backing.
+		case useBogusBacking:
 			dev.Backing = object.NewNetwork(ctx.VCClient.Client, vimtypes.ManagedObjectReference{
 				Type:  "Network",
 				Value: "does-not-exist",
 			})
-		} else {
+		default:
 			dev.Backing = ctx.GetNetwork(0).Backing
 		}
 
@@ -247,6 +280,28 @@ var _ = Describe("UpdateVMClassEthCardFromDevice", Label(testlabels.VCSim), func
 			Expect(err.Error()).To(ContainSubstring("unable to get Ethernet card backing info"))
 			Expect(ethCard.Backing).To(BeNil())
 			Expect(ethCard.ExternalId).To(BeEmpty())
+		})
+	})
+
+	When("Device is pending placement", func() {
+		BeforeEach(func() {
+			dev.PendingPlacement = true
+			dev.NetworkID = ""
+			dev.ExternalID = ""
+			ethCard.Backing = &vimtypes.VirtualEthernetCardNetworkBackingInfo{
+				VirtualDeviceDeviceBackingInfo: vimtypes.VirtualDeviceDeviceBackingInfo{
+					DeviceName: "class-network",
+				},
+			}
+			ethCard.ExternalId = "class-external-id"
+		})
+
+		It("clears the class-supplied backing", func() {
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ethCard.Backing).To(BeNil())
+			Expect(ethCard.ExternalId).To(BeEmpty())
+			Expect(ethCard.MacAddress).To(Equal(macAddress))
+			Expect(ethCard.AddressType).To(Equal(string(vimtypes.VirtualEthernetCardMacTypeManual)))
 		})
 	})
 })

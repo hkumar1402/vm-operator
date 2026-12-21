@@ -493,6 +493,262 @@ func vmNetworkTests() {
 			Entry("PoweredOff - New Network", vmopv1.VirtualMachinePowerStateOff, true),
 		)
 
+		Context("simulate multi-portgroup VDS network", func() {
+			var np vdsNetworkProvider
+
+			BeforeEach(func() {
+				testConfig.WithNetworkEnv = builder.NetworkEnvVDS
+				np = vdsNetworkProvider{}
+
+				vm.Spec.Network = &vmopv1.VirtualMachineNetworkSpec{
+					Interfaces: []vmopv1.VirtualMachineNetworkInterfaceSpec{
+						{
+							Name: interfaceName0,
+							Network: &vmopv1common.PartialObjectRef{
+								TypeMeta: np.getTypeMeta(),
+								Name:     networkName0,
+							},
+						},
+					},
+				}
+			})
+
+			netIfKey := func(interfaceSpec vmopv1.VirtualMachineNetworkInterfaceSpec) client.ObjectKey {
+				return client.ObjectKey{
+					Namespace: vm.Namespace,
+					Name:      network.NetOPCRName(vm.Name, interfaceSpec.Network.Name, interfaceSpec.Name, false),
+				}
+			}
+
+			getNetIf := func(interfaceSpec vmopv1.VirtualMachineNetworkInterfaceSpec) *netopv1alpha1.NetworkInterface {
+				GinkgoHelper()
+				netIf := &netopv1alpha1.NetworkInterface{}
+				Expect(ctx.Client.Get(ctx, netIfKey(interfaceSpec), netIf)).To(Succeed())
+				return netIf
+			}
+
+			simulateAmbiguousPlacement := func(interfaceSpec vmopv1.VirtualMachineNetworkInterfaceSpec) {
+				GinkgoHelper()
+				netIf := getNetIf(interfaceSpec)
+				netIf.Status.Conditions = []netopv1alpha1.NetworkInterfaceCondition{
+					{
+						Type:   netopv1alpha1.NetworkInterfaceReady,
+						Status: corev1.ConditionFalse,
+					},
+					{
+						Type:   netopv1alpha1.NetworkInterfaceFailure,
+						Status: corev1.ConditionTrue,
+						Reason: netopv1alpha1.NetworkInterfaceFailureReasonAmbiguousPlacement,
+					},
+				}
+				Expect(ctx.Client.Status().Update(ctx, netIf)).To(Succeed())
+			}
+
+			zoneClusterMoIDs := func() []string {
+				GinkgoHelper()
+				var ids []string
+				for _, ccr := range ctx.GetAZClusterComputes(vm.Labels[corev1.LabelTopologyZone]) {
+					ids = append(ids, ccr.Reference().Value)
+				}
+				return ids
+			}
+
+			It("binds the interface to the placed cluster, then creates the VM", func() {
+				iface := vm.Spec.Network.Interfaces[0]
+
+				By("first reconcile creates the interface, which is not ready", func() {
+					err := createOrUpdateVM(ctx, vmProvider, vm)
+					Expect(err).To(MatchError(network.ErrNetworkInterfaceNotReady))
+					Expect(getNetIf(iface).Spec.Filter).To(BeNil())
+				})
+
+				simulateAmbiguousPlacement(iface)
+
+				var clusterMoID string
+				By("next reconcile places the VM and sets the cluster on the interface", func() {
+					err := createOrUpdateVM(ctx, vmProvider, vm)
+					Expect(err).To(MatchError(network.ErrNetworkInterfaceNotReady))
+					Expect(err).To(MatchError(ContainSubstring(
+						"waiting for the network provider to select a backing network on cluster")))
+					Expect(vm.Status.UniqueID).To(BeEmpty())
+
+					c := conditions.Get(vm, vmopv1.VirtualMachineConditionNetworkReady)
+					Expect(c).ToNot(BeNil())
+					Expect(c.Status).To(Equal(metav1.ConditionFalse))
+					Expect(c.Reason).To(Equal("NotReady"))
+
+					filter := getNetIf(iface).Spec.Filter
+					Expect(filter).ToNot(BeNil())
+					Expect(zoneClusterMoIDs()).To(ContainElement(filter.ClusterMoID))
+					clusterMoID = filter.ClusterMoID
+				})
+
+				By("a reconcile before the provider binds the interface does not create the VM", func() {
+					err := createOrUpdateVM(ctx, vmProvider, vm)
+					Expect(err).To(MatchError(network.ErrNetworkInterfaceNotReady))
+					Expect(vm.Status.UniqueID).To(BeEmpty())
+
+					// Placement runs again, but the filter stays pinned.
+					Expect(getNetIf(iface).Spec.Filter).To(Equal(
+						&netopv1alpha1.NetworkInterfaceFilter{ClusterMoID: clusterMoID}))
+				})
+
+				By("simulate the provider binding the interface", func() {
+					np.simulateInterfaceReconcile(ctx, vm, iface, 0)
+				})
+
+				By("next reconcile creates the VM with the bound backing", func() {
+					Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+					Expect(vm.Status.UniqueID).ToNot(BeEmpty())
+					Expect(conditions.IsTrue(vm, vmopv1.VirtualMachineConditionNetworkReady)).To(BeTrue())
+
+					vcVM := ctx.GetVMFromMoID(vm.Status.UniqueID)
+					devList, err := vcVM.Device(ctx)
+					Expect(err).ToNot(HaveOccurred())
+					l := devList.SelectByType(&vimtypes.VirtualEthernetCard{})
+					Expect(l).To(HaveLen(1))
+					np.assertEthernetCard(ctx, l[0], iface, 0)
+
+					Expect(getNetIf(iface).Spec.Filter).To(Equal(
+						&netopv1alpha1.NetworkInterfaceFilter{ClusterMoID: clusterMoID}))
+				})
+			})
+
+			When("the VM also has an interface on a single-portgroup network", func() {
+				BeforeEach(func() {
+					vm.Spec.Network.Interfaces = append(vm.Spec.Network.Interfaces,
+						vmopv1.VirtualMachineNetworkInterfaceSpec{
+							Name: interfaceName1,
+							Network: &vmopv1common.PartialObjectRef{
+								TypeMeta: np.getTypeMeta(),
+								Name:     networkName1,
+							},
+						})
+				})
+
+				It("binds only the multi-portgroup interface, and backs both NICs", func() {
+					iface0, iface1 := vm.Spec.Network.Interfaces[0], vm.Spec.Network.Interfaces[1]
+
+					Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(MatchError(network.ErrNetworkInterfaceNotReady))
+					simulateAmbiguousPlacement(iface0)
+					np.simulateInterfaceReconcile(ctx, vm, iface1, 1)
+
+					Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(MatchError(network.ErrNetworkInterfaceNotReady))
+					Expect(vm.Status.UniqueID).To(BeEmpty())
+					Expect(getNetIf(iface0).Spec.Filter).ToNot(BeNil())
+					Expect(getNetIf(iface1).Spec.Filter).To(BeNil())
+
+					np.simulateInterfaceReconcile(ctx, vm, iface0, 0)
+					Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+					Expect(vm.Status.UniqueID).ToNot(BeEmpty())
+
+					vcVM := ctx.GetVMFromMoID(vm.Status.UniqueID)
+					devList, err := vcVM.Device(ctx)
+					Expect(err).ToNot(HaveOccurred())
+					l := devList.SelectByType(&vimtypes.VirtualEthernetCard{})
+					Expect(l).To(HaveLen(2))
+					np.assertEthernetCard(ctx, l[0], iface0, 0)
+					np.assertEthernetCard(ctx, l[1], iface1, 1)
+
+					Expect(getNetIf(iface1).Spec.Filter).To(BeNil())
+				})
+			})
+
+			When("the VM only uses a single-portgroup network", func() {
+				It("never sets the cluster filter", func() {
+					iface := vm.Spec.Network.Interfaces[0]
+
+					Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(MatchError(network.ErrNetworkInterfaceNotReady))
+					np.simulateInterfaceReconcile(ctx, vm, iface, 0)
+					Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+					Expect(vm.Status.UniqueID).ToNot(BeEmpty())
+					Expect(getNetIf(iface).Spec.Filter).To(BeNil())
+				})
+			})
+
+			When("the bound backing network is not available on the selected cluster", func() {
+				It("does not create the VM and reports an error", func() {
+					iface := vm.Spec.Network.Interfaces[0]
+
+					Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(MatchError(network.ErrNetworkInterfaceNotReady))
+					simulateAmbiguousPlacement(iface)
+					Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(MatchError(network.ErrNetworkInterfaceNotReady))
+
+					var unreachablePG string
+					By("create a portgroup on a switch that has no hosts", func() {
+						folders, err := ctx.Datacenter.Folders(ctx)
+						Expect(err).ToNot(HaveOccurred())
+						task, err := folders.NetworkFolder.CreateDVS(ctx, vimtypes.DVSCreateSpec{
+							ConfigSpec: &vimtypes.DVSConfigSpec{Name: "no-hosts-dvs"},
+						})
+						Expect(err).ToNot(HaveOccurred())
+						info, err := task.WaitForResult(ctx)
+						Expect(err).ToNot(HaveOccurred())
+						dvs := object.NewDistributedVirtualSwitch(ctx.VCClient.Client,
+							info.Result.(vimtypes.ManagedObjectReference))
+						task, err = dvs.AddPortgroup(ctx, []vimtypes.DVPortgroupConfigSpec{
+							{Name: "no-hosts-pg", Type: string(vimtypes.DistributedVirtualPortgroupPortgroupTypeEarlyBinding)},
+						})
+						Expect(err).ToNot(HaveOccurred())
+						Expect(task.Wait(ctx)).To(Succeed())
+						pg, err := ctx.Finder.Network(ctx, "no-hosts-pg")
+						Expect(err).ToNot(HaveOccurred())
+						unreachablePG = pg.Reference().Value
+					})
+
+					By("simulate the provider binding to a portgroup that is not on the cluster", func() {
+						netIf := getNetIf(iface)
+						netIf.Status.NetworkID = unreachablePG
+						netIf.Status.ExternalID = extID(networkName0, interfaceName0)
+						netIf.Status.Conditions = []netopv1alpha1.NetworkInterfaceCondition{
+							{
+								Type:   netopv1alpha1.NetworkInterfaceReady,
+								Status: corev1.ConditionTrue,
+							},
+						}
+						Expect(ctx.Client.Status().Update(ctx, netIf)).To(Succeed())
+					})
+
+					// VM Operator does not check the backing itself: the
+					// create task fails. vCenter reports CannotAccessNetwork;
+					// vcsim reports InvalidArgument.
+					err := createOrUpdateVM(ctx, vmProvider, vm)
+					Expect(err).To(MatchError(ContainSubstring("failed to wait for create task")))
+					Expect(vm.Status.UniqueID).To(BeEmpty())
+				})
+			})
+
+			When("Fast Deploy is disabled", func() {
+				BeforeEach(func() {
+					pkgcfg.SetContext(parentCtx, func(config *pkgcfg.Config) {
+						config.Features.FastDeploy = false
+					})
+				})
+
+				It("creates the VM on the cluster of the VM's zone", func() {
+					iface := vm.Spec.Network.Interfaces[0]
+
+					Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(MatchError(network.ErrNetworkInterfaceNotReady))
+					simulateAmbiguousPlacement(iface)
+					Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(MatchError(network.ErrNetworkInterfaceNotReady))
+
+					clusterMoID := getNetIf(iface).Spec.Filter.ClusterMoID
+					Expect(zoneClusterMoIDs()).To(ContainElement(clusterMoID))
+
+					np.simulateInterfaceReconcile(ctx, vm, iface, 0)
+					Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+					Expect(vm.Status.UniqueID).ToNot(BeEmpty())
+
+					vcVM := ctx.GetVMFromMoID(vm.Status.UniqueID)
+					rp, err := vcVM.ResourcePool(ctx)
+					Expect(err).ToNot(HaveOccurred())
+					owner, err := rp.Owner(ctx)
+					Expect(err).ToNot(HaveOccurred())
+					Expect(owner.Reference().Value).To(Equal(clusterMoID))
+				})
+			})
+		})
+
 		Context("simulate mixed interface provider types", func() {
 			BeforeEach(func() {
 				pkgcfg.SetContext(parentCtx, func(config *pkgcfg.Config) {

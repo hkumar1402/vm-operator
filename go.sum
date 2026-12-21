@@ -170,6 +170,8 @@ github.com/vmware-tanzu/image-registry-operator-api v0.0.0-20250813160346-0f6259
 github.com/vmware-tanzu/image-registry-operator-api v0.0.0-20250813160346-0f6259af5cbb/go.mod h1:sh4NJb1tCbzNRJ+ajRuu3thDovFN10Hic2wYmyklG/M=
 github.com/vmware-tanzu/net-operator-api v0.0.0-20260619161849-aeb1b9769d4b h1:ptVskm/tvnq46YEEnhp5ZDS3sHMExsYHsesPPPeaFhg=
 github.com/vmware-tanzu/net-operator-api v0.0.0-20260619161849-aeb1b9769d4b/go.mod h1:w6QJGm3crIA16ZIz1FVQXD2NVeJhOgGXxW05RbVTSTo=
+github.com/vmware-tanzu/net-operator-api v0.0.0-20261006035602-1356d2743223 h1:X/rx6FdkXyXm/GSLfC45Un5UZo1AYKIbtbPFAuIUAJg=
+github.com/vmware-tanzu/net-operator-api v0.0.0-20261006035602-1356d2743223/go.mod h1:GZeD05L6Hd7JOCKDej2/N12//VT9jHUamkuiMPghk38=
 github.com/vmware-tanzu/nsx-operator/pkg/apis v0.0.0-20261106031027-183b44a9b839 h1:GBXCwc7RHZwNOfojnG7b9c7zvAZu90w2pFw9/VS1W7Y=
 github.com/vmware-tanzu/nsx-operator/pkg/apis v0.0.0-20261106031027-183b44a9b839/go.mod h1:lyi/HGVxk/UK+bGCSSGdsZB6ep/NxN+NZ6AdQqcxWrg=
 github.com/vmware/govmomi v0.57.0-alpha.0.0.20261201194335-b4cceb2318ea h1:nD1LnxtxgEDzkJHh1r47gb82f17dbt63zITPs+zOeZQ=

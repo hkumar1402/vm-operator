@@ -31,6 +31,7 @@ import (
 	pkgconst "github.com/vmware-tanzu/vm-operator/pkg/constants"
 	"github.com/vmware-tanzu/vm-operator/pkg/constants/testlabels"
 	pkgctx "github.com/vmware-tanzu/vm-operator/pkg/context"
+	pkgerr "github.com/vmware-tanzu/vm-operator/pkg/errors"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/network"
 	"github.com/vmware-tanzu/vm-operator/pkg/util/ptr"
 	"github.com/vmware-tanzu/vm-operator/test/builder"
@@ -2955,6 +2956,219 @@ var _ = Describe("CreateNetworkDevices", Label(testlabels.VCSim), func() {
 				Expect(err).To(MatchError("interface \"eth0\": network interface is not ready: failure - SomeReason: something went wrong"))
 			})
 		})
+
+		Context("multi-portgroup network", func() {
+			ambiguousPlacement := netopv1alpha1.NetworkInterfaceCondition{
+				Type:   netopv1alpha1.NetworkInterfaceFailure,
+				Status: corev1.ConditionTrue,
+				Reason: netopv1alpha1.NetworkInterfaceFailureReasonAmbiguousPlacement,
+			}
+			readyCond := netopv1alpha1.NetworkInterfaceCondition{
+				Type:   netopv1alpha1.NetworkInterfaceReady,
+				Status: corev1.ConditionTrue,
+			}
+
+			var netIf0, netIf1 *netopv1alpha1.NetworkInterface
+
+			BeforeEach(func() {
+				netIf0 = &netopv1alpha1.NetworkInterface{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      interfaceKey0.Name,
+						Namespace: interfaceKey0.Namespace,
+					},
+				}
+				netIf1 = &netopv1alpha1.NetworkInterface{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      interfaceKey1.Name,
+						Namespace: interfaceKey1.Namespace,
+					},
+					Status: netopv1alpha1.NetworkInterfaceStatus{
+						NetworkID:  "dvportgroup-42",
+						ExternalID: externalID1,
+						Conditions: []netopv1alpha1.NetworkInterfaceCondition{readyCond},
+					},
+				}
+				vm.Spec.Network.Interfaces[0].MACAddr = macAddress0
+			})
+
+			JustBeforeEach(func() {
+				// The objects are created by the outer JustBeforeEach, so
+				// call again now that they exist with the desired status.
+				devices, err = network.CreateNetworkDevices(
+					ctx,
+					vm,
+					ctx.Client,
+					ctx.VCClient.Client,
+					ctx.Finder)
+			})
+
+			assertPending := func(expectedMsg string) {
+				GinkgoHelper()
+				Expect(err).ToNot(HaveOccurred())
+				Expect(devices).To(HaveLen(2))
+
+				dev0 := devices[0]
+				Expect(dev0.PendingPlacement).To(BeTrue())
+				Expect(dev0.PendingMessage).To(Equal(expectedMsg))
+				Expect(dev0.ProviderType).To(Equal(pkgcfg.NetworkProviderTypeVDS))
+				Expect(dev0.InterfaceName).To(Equal(interfaceName0))
+				Expect(dev0.InterfaceObj).ToNot(BeNil())
+				Expect(dev0.Backing).To(BeNil())
+				Expect(dev0.NetworkID).To(BeEmpty())
+				Expect(dev0.ExternalID).To(BeEmpty())
+				Expect(dev0.MacAddress).To(Equal(expectedMACAddress0))
+
+				dev1 := devices[1]
+				Expect(dev1.PendingPlacement).To(BeFalse())
+				Expect(dev1.NetworkID).To(Equal("dvportgroup-42"))
+				Expect(dev1.Backing).ToNot(BeNil())
+			}
+
+			When("the provider reports AmbiguousPlacement", func() {
+				BeforeEach(func() {
+					netIf0.Status.Conditions = []netopv1alpha1.NetworkInterfaceCondition{ambiguousPlacement}
+					initObjects = append(initObjects, netIf0, netIf1)
+				})
+
+				It("returns a pending device without a message", func() {
+					assertPending("")
+					Expect(network.PendingPlacementMessage(devices)).To(Equal(
+						`interface "eth0" waiting for placement to select a cluster`))
+				})
+
+				It("does not set the cluster filter", func() {
+					obj := &netopv1alpha1.NetworkInterface{}
+					Expect(ctx.Client.Get(ctx, interfaceKey0, obj)).To(Succeed())
+					Expect(obj.Spec.Filter).To(BeNil())
+					Expect(ctx.Client.Get(ctx, interfaceKey1, obj)).To(Succeed())
+					Expect(obj.Spec.Filter).To(BeNil())
+				})
+			})
+
+			When("the cluster filter is set and the provider has not bound the interface yet", func() {
+				BeforeEach(func() {
+					netIf0.Spec.Filter = &netopv1alpha1.NetworkInterfaceFilter{ClusterMoID: "domain-c1"}
+					initObjects = append(initObjects, netIf0, netIf1)
+				})
+
+				It("returns a pending device and does not change the filter", func() {
+					assertPending("")
+
+					obj := &netopv1alpha1.NetworkInterface{}
+					Expect(ctx.Client.Get(ctx, interfaceKey0, obj)).To(Succeed())
+					Expect(obj.Spec.Filter).To(Equal(&netopv1alpha1.NetworkInterfaceFilter{ClusterMoID: "domain-c1"}))
+				})
+			})
+
+			When("the cluster filter is set and the provider reports NoCandidateNetwork", func() {
+				BeforeEach(func() {
+					netIf0.Spec.Filter = &netopv1alpha1.NetworkInterfaceFilter{ClusterMoID: "domain-c1"}
+					netIf0.Status.Conditions = []netopv1alpha1.NetworkInterfaceCondition{
+						{
+							Type:    netopv1alpha1.NetworkInterfaceFailure,
+							Status:  corev1.ConditionTrue,
+							Reason:  netopv1alpha1.NetworkInterfaceFailureReasonNoCandidateNetwork,
+							Message: "no portgroup on domain-c1",
+						},
+					}
+					initObjects = append(initObjects, netIf0, netIf1)
+				})
+
+				It("returns a pending device with the provider's message", func() {
+					assertPending("NoCandidateNetwork: no portgroup on domain-c1")
+					Expect(network.PendingPlacementMessage(devices)).To(Equal(
+						`interface "eth0" waiting for placement to select a cluster: ` +
+							"NoCandidateNetwork: no portgroup on domain-c1"))
+				})
+			})
+
+			When("the cluster filter is set and the interface is bound", func() {
+				BeforeEach(func() {
+					netIf0.Spec.Filter = &netopv1alpha1.NetworkInterfaceFilter{ClusterMoID: "domain-c1"}
+					netIf0.Status = netopv1alpha1.NetworkInterfaceStatus{
+						NetworkID:  "dvportgroup-43",
+						ExternalID: externalID0,
+						Conditions: []netopv1alpha1.NetworkInterfaceCondition{readyCond},
+					}
+					initObjects = append(initObjects, netIf0, netIf1)
+				})
+
+				It("returns a bound device", func() {
+					Expect(err).ToNot(HaveOccurred())
+					Expect(devices).To(HaveLen(2))
+					Expect(devices[0].PendingPlacement).To(BeFalse())
+					Expect(devices[0].NetworkID).To(Equal("dvportgroup-43"))
+					Expect(devices[0].ExternalID).To(Equal(externalID0))
+					Expect(devices[0].Backing).ToNot(BeNil())
+					Expect(network.PendingPlacementMessage(devices)).To(BeEmpty())
+				})
+			})
+
+			When("the provider reports another failure and there is no cluster filter", func() {
+				BeforeEach(func() {
+					netIf0.Status.Conditions = []netopv1alpha1.NetworkInterfaceCondition{
+						{
+							Type:    netopv1alpha1.NetworkInterfaceFailure,
+							Status:  corev1.ConditionTrue,
+							Reason:  netopv1alpha1.NetworkInterfaceFailureReasonNoCandidateNetwork,
+							Message: "no portgroup",
+						},
+					}
+					initObjects = append(initObjects, netIf0, netIf1)
+				})
+
+				It("returns a not ready error", func() {
+					Expect(err).To(MatchError(network.ErrNetworkInterfaceNotReady))
+					Expect(devices).To(BeEmpty())
+				})
+			})
+
+			When("an external NetworkInterface reports AmbiguousPlacement", func() {
+				const externalName = "my-external-netif"
+
+				BeforeEach(func() {
+					testConfig.WithNetworkEnv = builder.NetworkEnvVDS
+					vm.Spec.Network.Interfaces = []vmopv1.VirtualMachineNetworkInterfaceSpec{
+						{
+							Name: interfaceName0,
+							ExternalRef: &common.LocalObjectRef{
+								APIVersion: netopv1alpha1.SchemeGroupVersion.String(),
+								Kind:       "NetworkInterface",
+								Name:       externalName,
+							},
+						},
+					}
+					initObjects = append(initObjects, &netopv1alpha1.NetworkInterface{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      externalName,
+							Namespace: vm.Namespace,
+						},
+						Spec: netopv1alpha1.NetworkInterfaceSpec{
+							NetworkName: networkName0,
+						},
+						Status: netopv1alpha1.NetworkInterfaceStatus{
+							Conditions: []netopv1alpha1.NetworkInterfaceCondition{ambiguousPlacement},
+						},
+					})
+				})
+
+				It("returns a not ready error instead of a pending device", func() {
+					pkgcfg.SetContext(ctx, func(config *pkgcfg.Config) {
+						config.Features.BringYourOwnNetworkInterface = true
+					})
+
+					devices, err = network.CreateNetworkDevices(
+						ctx,
+						vm,
+						ctx.Client,
+						ctx.VCClient.Client,
+						ctx.Finder)
+					Expect(err).To(MatchError(network.ErrNetworkInterfaceNotReady))
+					Expect(err).To(MatchError(ContainSubstring("AmbiguousPlacement")))
+					Expect(devices).To(BeEmpty())
+				})
+			})
+		})
 	})
 
 	Context("NSXT", func() {
@@ -3558,6 +3772,260 @@ var _ = Describe("CreateNetworkDevices", Label(testlabels.VCSim), func() {
 					ctx, vm, ctx.Client, ctx.VCClient.Client, ctx.Finder)
 				Expect(err).To(MatchError(network.ErrNetworkInterfaceNotReady))
 				Expect(devices).To(BeEmpty())
+			})
+		})
+	})
+})
+
+var _ = Describe("Multi-portgroup VDS networks", Label(testlabels.VCSim), func() {
+
+	const (
+		interfaceName = "eth0"
+		networkName   = "my-vds-network"
+	)
+
+	var (
+		ctx         *builder.TestContextForVCSim
+		initObjects []client.Object
+		vm          *vmopv1.VirtualMachine
+		netIfKey    client.ObjectKey
+	)
+
+	BeforeEach(func() {
+		network.RetryTimeout = 1 * time.Millisecond
+
+		vm = &vmopv1.VirtualMachine{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "multi-pg-vm",
+				Namespace: "multi-pg-ns",
+				UID:       "multi-pg-uid",
+			},
+			Spec: vmopv1.VirtualMachineSpec{
+				Network: &vmopv1.VirtualMachineNetworkSpec{
+					Interfaces: []vmopv1.VirtualMachineNetworkInterfaceSpec{
+						{
+							Name: interfaceName,
+							Network: &common.PartialObjectRef{
+								TypeMeta: netOPNetworkTypeMeta,
+								Name:     networkName,
+							},
+						},
+					},
+				},
+			},
+		}
+
+		netIfKey = client.ObjectKey{
+			Namespace: vm.Namespace,
+			Name:      network.NetOPCRName(vm.Name, networkName, interfaceName, false),
+		}
+	})
+
+	JustBeforeEach(func() {
+		ctx = suite.NewTestContextForVCSim(
+			builder.VCSimTestConfig{WithNetworkEnv: builder.NetworkEnvVDS},
+			initObjects...)
+	})
+
+	AfterEach(func() {
+		ctx.AfterEach()
+		ctx = nil
+		initObjects = nil
+	})
+
+	getNetIf := func() *netopv1alpha1.NetworkInterface {
+		GinkgoHelper()
+		netIf := &netopv1alpha1.NetworkInterface{}
+		Expect(ctx.Client.Get(ctx, netIfKey, netIf)).To(Succeed())
+		return netIf
+	}
+
+	newNetIf := func(filterCluster, networkID string) *netopv1alpha1.NetworkInterface {
+		netIf := &netopv1alpha1.NetworkInterface{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      netIfKey.Name,
+				Namespace: netIfKey.Namespace,
+			},
+			Spec: netopv1alpha1.NetworkInterfaceSpec{
+				NetworkName: networkName,
+			},
+		}
+		if filterCluster != "" {
+			netIf.Spec.Filter = &netopv1alpha1.NetworkInterfaceFilter{ClusterMoID: filterCluster}
+		}
+		if networkID != "" {
+			netIf.Status.NetworkID = networkID
+			netIf.Status.Conditions = []netopv1alpha1.NetworkInterfaceCondition{
+				{
+					Type:   netopv1alpha1.NetworkInterfaceReady,
+					Status: corev1.ConditionTrue,
+				},
+			}
+		}
+		return netIf
+	}
+
+	Describe("BindPendingNetworkInterfaces", func() {
+
+		When("no device is pending", func() {
+			It("returns nil and does not need a cluster", func() {
+				devices := []network.Device{{InterfaceName: interfaceName}}
+				Expect(network.BindPendingNetworkInterfaces(ctx, ctx.Client, devices, "")).To(Succeed())
+			})
+		})
+
+		When("a device is pending", func() {
+			var netIf *netopv1alpha1.NetworkInterface
+
+			BeforeEach(func() {
+				netIf = newNetIf("", "")
+				netIf.Status.Conditions = []netopv1alpha1.NetworkInterfaceCondition{
+					{
+						Type:   netopv1alpha1.NetworkInterfaceFailure,
+						Status: corev1.ConditionTrue,
+						Reason: netopv1alpha1.NetworkInterfaceFailureReasonAmbiguousPlacement,
+					},
+				}
+				initObjects = append(initObjects, netIf)
+			})
+
+			pendingDevices := func(msg string) []network.Device {
+				return []network.Device{
+					{
+						InterfaceName:    interfaceName,
+						InterfaceObj:     getNetIf(),
+						PendingPlacement: true,
+						PendingMessage:   msg,
+					},
+					{
+						InterfaceName: "eth1",
+						NetworkID:     "dvportgroup-42",
+					},
+				}
+			}
+
+			It("returns an error without a cluster", func() {
+				err := network.BindPendingNetworkInterfaces(ctx, ctx.Client, pendingDevices(""), "")
+				Expect(err).To(MatchError(ContainSubstring("cluster is required")))
+				Expect(getNetIf().Spec.Filter).To(BeNil())
+			})
+
+			It("sets the cluster filter and returns a not ready error", func() {
+				err := network.BindPendingNetworkInterfaces(ctx, ctx.Client, pendingDevices(""), "domain-c1")
+				Expect(err).To(MatchError(network.ErrNetworkInterfaceNotReady))
+				Expect(err).To(MatchError(`interface "eth0": network interface is not ready: ` +
+					"waiting for the network provider to select a backing network on cluster domain-c1"))
+				Expect(getNetIf().Spec.Filter).To(Equal(
+					&netopv1alpha1.NetworkInterfaceFilter{ClusterMoID: "domain-c1"}))
+			})
+
+			It("returns an error that does not cause a rate-limited requeue", func() {
+				// The NetworkInterface watch requeues the VM once the
+				// provider binds the interface.
+				err := network.BindPendingNetworkInterfaces(ctx, ctx.Client, pendingDevices(""), "domain-c1")
+				Expect(pkgerr.IsNoRequeueError(err)).To(BeTrue())
+			})
+
+			It("includes the pending message in the error", func() {
+				err := network.BindPendingNetworkInterfaces(
+					ctx, ctx.Client, pendingDevices("NoCandidateNetwork: nope"), "domain-c1")
+				Expect(err).To(MatchError(network.ErrNetworkInterfaceNotReady))
+				Expect(err).To(MatchError(HaveSuffix(": NoCandidateNetwork: nope")))
+			})
+
+			When("the filter is already set to another cluster", func() {
+				BeforeEach(func() {
+					netIf.Spec.Filter = &netopv1alpha1.NetworkInterfaceFilter{ClusterMoID: "domain-c1"}
+				})
+
+				It("keeps the filter and reports the filter's cluster", func() {
+					err := network.BindPendingNetworkInterfaces(ctx, ctx.Client, pendingDevices(""), "domain-c2")
+					Expect(err).To(MatchError(network.ErrNetworkInterfaceNotReady))
+					Expect(err).To(MatchError(HaveSuffix("on cluster domain-c1")))
+					Expect(getNetIf().Spec.Filter).To(Equal(
+						&netopv1alpha1.NetworkInterfaceFilter{ClusterMoID: "domain-c1"}))
+				})
+			})
+
+			When("the filter is set and the provider reports NoCandidateNetwork", func() {
+				BeforeEach(func() {
+					netIf.Spec.Filter = &netopv1alpha1.NetworkInterfaceFilter{ClusterMoID: "domain-c1"}
+					netIf.Status.Conditions = []netopv1alpha1.NetworkInterfaceCondition{
+						{
+							Type:    netopv1alpha1.NetworkInterfaceFailure,
+							Status:  corev1.ConditionTrue,
+							Reason:  netopv1alpha1.NetworkInterfaceFailureReasonNoCandidateNetwork,
+							Message: "nope",
+						},
+					}
+				})
+
+				It("keeps the filter and returns the provider's message", func() {
+					err := network.BindPendingNetworkInterfaces(
+						ctx, ctx.Client, pendingDevices("NoCandidateNetwork: nope"), "domain-c2")
+					Expect(err).To(MatchError(network.ErrNetworkInterfaceNotReady))
+					Expect(err).To(MatchError(HaveSuffix("on cluster domain-c1: NoCandidateNetwork: nope")))
+					Expect(getNetIf().Spec.Filter).To(Equal(
+						&netopv1alpha1.NetworkInterfaceFilter{ClusterMoID: "domain-c1"}))
+				})
+			})
+		})
+	})
+
+	Describe("CreateAndWaitForNetworkInterfaces with a cluster", func() {
+		var (
+			devices []network.Device
+			err     error
+		)
+
+		JustBeforeEach(func() {
+			vmCtx := pkgctx.VirtualMachineContext{
+				Context: ctx,
+				Logger:  suite.GetLogger().WithName("network_test"),
+				VM:      vm,
+			}
+			clusterMoRef := ctx.GetFirstClusterFromFirstZone().Reference()
+			devices, err = network.CreateAndWaitForNetworkInterfaces(
+				vmCtx,
+				ctx.Client,
+				ctx.VCClient.Client,
+				ctx.Finder,
+				&clusterMoRef,
+				vm.Spec.Network)
+		})
+
+		When("the interface is new", func() {
+			It("sets the cluster filter", func() {
+				Expect(err).To(MatchError(network.ErrNetworkInterfaceNotReady))
+				Expect(devices).To(BeEmpty())
+				Expect(getNetIf().Spec.Filter).To(Equal(&netopv1alpha1.NetworkInterfaceFilter{
+					ClusterMoID: ctx.GetFirstClusterFromFirstZone().Reference().Value,
+				}))
+			})
+		})
+
+		When("the interface is already bound", func() {
+			BeforeEach(func() {
+				initObjects = append(initObjects, newNetIf("", "dvportgroup-42"))
+			})
+
+			It("does not set the cluster filter", func() {
+				Expect(err).ToNot(HaveOccurred())
+				Expect(devices).To(HaveLen(1))
+				Expect(getNetIf().Spec.Filter).To(BeNil())
+			})
+		})
+
+		When("the interface is bound with a filter for another cluster", func() {
+			BeforeEach(func() {
+				initObjects = append(initObjects, newNetIf("domain-c999", "dvportgroup-42"))
+			})
+
+			It("does not change the cluster filter", func() {
+				Expect(err).ToNot(HaveOccurred())
+				Expect(devices).To(HaveLen(1))
+				Expect(getNetIf().Spec.Filter).To(Equal(
+					&netopv1alpha1.NetworkInterfaceFilter{ClusterMoID: "domain-c999"}))
 			})
 		})
 	})

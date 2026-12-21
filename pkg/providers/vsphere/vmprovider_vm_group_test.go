@@ -11,18 +11,24 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/vmware/govmomi/object"
+	vimtypes "github.com/vmware/govmomi/vim25/types"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	netopv1alpha1 "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
+
 	topologyv1 "github.com/vmware-tanzu/vm-operator/external/tanzu-topology/api/v1alpha1"
 
 	vmopv1 "github.com/vmware-tanzu/vm-operator/api/v1alpha6"
+	vmopv1common "github.com/vmware-tanzu/vm-operator/api/v1alpha6/common"
 	"github.com/vmware-tanzu/vm-operator/pkg/conditions"
 	pkgcfg "github.com/vmware-tanzu/vm-operator/pkg/config"
 	pkgerr "github.com/vmware-tanzu/vm-operator/pkg/errors"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere"
+	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/network"
 	kubeutil "github.com/vmware-tanzu/vm-operator/pkg/util/kube"
 	"github.com/vmware-tanzu/vm-operator/test/builder"
 )
@@ -218,6 +224,79 @@ func vmGroupTests() {
 					})
 					By("VM has expected group linked condition", func() {
 						Expect(conditions.IsTrue(vm, vmopv1.VirtualMachineGroupMemberConditionGroupLinked)).To(BeTrue())
+					})
+				})
+
+				When("the VM has an interface on a multi-portgroup VDS network", func() {
+					const (
+						interfaceName = "eth0"
+						networkName   = "my-network-0"
+					)
+
+					var np vdsNetworkProvider
+
+					BeforeEach(func() {
+						testConfig.WithNetworkEnv = builder.NetworkEnvVDS
+						np = vdsNetworkProvider{}
+						vm.Spec.Network = &vmopv1.VirtualMachineNetworkSpec{
+							Interfaces: []vmopv1.VirtualMachineNetworkInterfaceSpec{
+								{
+									Name: interfaceName,
+									Network: &vmopv1common.PartialObjectRef{
+										TypeMeta: np.getTypeMeta(),
+										Name:     networkName,
+									},
+								},
+							},
+						}
+					})
+
+					Specify("the interface is bound for the group's cluster", func() {
+						iface := vm.Spec.Network.Interfaces[0]
+						netIf := &netopv1alpha1.NetworkInterface{}
+						netIfKey := client.ObjectKey{
+							Namespace: vm.Namespace,
+							Name:      network.NetOPCRName(vm.Name, networkName, interfaceName, false),
+						}
+
+						Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(MatchError(network.ErrNetworkInterfaceNotReady))
+
+						By("simulate the provider reporting AmbiguousPlacement", func() {
+							Expect(ctx.Client.Get(ctx, netIfKey, netIf)).To(Succeed())
+							netIf.Status.Conditions = []netopv1alpha1.NetworkInterfaceCondition{
+								{
+									Type:   netopv1alpha1.NetworkInterfaceFailure,
+									Status: corev1.ConditionTrue,
+									Reason: netopv1alpha1.NetworkInterfaceFailureReasonAmbiguousPlacement,
+								},
+							}
+							Expect(ctx.Client.Status().Update(ctx, netIf)).To(Succeed())
+						})
+
+						Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(MatchError(network.ErrNetworkInterfaceNotReady))
+						Expect(vm.Status.UniqueID).To(BeEmpty())
+
+						rp := object.NewResourcePool(ctx.VCClient.Client,
+							vimtypes.ManagedObjectReference{Type: "ResourcePool", Value: groupPool})
+						groupCluster, err := rp.Owner(ctx)
+						Expect(err).ToNot(HaveOccurred())
+
+						Expect(ctx.Client.Get(ctx, netIfKey, netIf)).To(Succeed())
+						Expect(netIf.Spec.Filter).To(Equal(&netopv1alpha1.NetworkInterfaceFilter{
+							ClusterMoID: groupCluster.Reference().Value,
+						}))
+
+						np.simulateInterfaceReconcile(ctx, vm, iface, 0)
+
+						vcVM, err := createOrUpdateAndGetVcVM(ctx, vmProvider, vm)
+						Expect(err).ToNot(HaveOccurred())
+						Expect(vm.Status.Zone).To(Equal(groupZone))
+
+						devList, err := vcVM.Device(ctx)
+						Expect(err).ToNot(HaveOccurred())
+						l := devList.SelectByType(&vimtypes.VirtualEthernetCard{})
+						Expect(l).To(HaveLen(1))
+						np.assertEthernetCard(ctx, l[0], iface, 0)
 					})
 				})
 			})

@@ -58,7 +58,7 @@ require (
 	github.com/onsi/ginkgo/v2 v2.34.0
 	github.com/onsi/gomega v1.44.0
 	github.com/sirupsen/logrus v1.10.2
-	github.com/vmware-tanzu/net-operator-api v0.0.0-20260619161849-aeb1b9769d4b
+	github.com/vmware-tanzu/net-operator-api v0.0.0-20261006035602-1356d2743223
 	github.com/vmware-tanzu/nsx-operator/pkg/apis v0.0.0-20261106031027-183b44a9b839
 	github.com/vmware-tanzu/vm-operator v1.9.0
 	github.com/vmware-tanzu/vm-operator/api v0.0.0-00010101000000-000000000000

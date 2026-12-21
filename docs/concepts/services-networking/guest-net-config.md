@@ -401,6 +401,27 @@ status:
           state: "preferred"
 ```
 
+## VDS Networks Backed by Multiple Portgroups
+
+On a vSphere Distributed Switch (VDS) Supervisor, a network can be backed by more than one distributed portgroup on the same subnet, typically one per vSphere cluster. The network provider can only choose the portgroup for a VM's interface after it knows which cluster the VM runs on. No change to the VM spec is needed: VM Operator handles this when it creates the VM, and when an interface is added to an existing VM.
+
+During VM creation:
+
+1. VM Operator creates the interface's `NetworkInterface`. The network provider reports that it cannot choose a portgroup yet (failure reason `AmbiguousPlacement`).
+2. VM Operator places the VM without that interface's NIC, then records the selected cluster in the interface's `spec.filter.clusterMoID`.
+3. The network provider binds the interface to the portgroup for that cluster, and VM Operator creates the VM with the NIC backed by that portgroup. If the portgroup is not available on the cluster selected for the VM, vCenter fails the create with a `CannotAccessNetwork` fault, which is reported on the VM's `Created` condition.
+
+When an interface is added to an existing VM, VM Operator sets `spec.filter.clusterMoID` to the VM's current cluster. VM Operator never changes `spec.filter` on an interface that is already bound to a portgroup, and it never sets it on interfaces referenced by `externalRef`.
+
+While this happens, the VM's `NetworkReady` condition is `False`:
+
+| Reason | Meaning |
+|---|---|
+| `PendingPlacement` | At least one interface is waiting for placement to select the VM's cluster. If the network provider reported a problem, such as `NoCandidateNetwork` (no portgroup of the network on the selected cluster), it is included in the message. |
+| `NotReady` | The cluster was recorded and VM Operator is waiting for the network provider to bind the interface. The message names the interface and the cluster. |
+
+Once VM Operator records a cluster in `spec.filter.clusterMoID` during creation, it does not change it. If the message shows `NoCandidateNetwork`, the selected cluster has no portgroup of the network, and the VM is not created until the network provider can bind the interface. To recover, make a portgroup of the network available on that cluster, or delete the interface's `NetworkInterface` before the VM is created: VM Operator recreates it and places the VM again.
+
 ## Troubleshooting Network Configuration
 
 ### Common Issues

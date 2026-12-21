@@ -225,6 +225,7 @@ The primary configuration is in `vmservice/config/wcp.yaml`:
 | `VEEAM_SSH_ADDRESS` | SSH server of the Veeam host for the relay: `host` or `host:port` | `VEEAM_SERVER`'s host, port `22` | ❌ |
 | `VEEAM_SSH_USERNAME` / `VEEAM_SSH_PASSWORD` | Administrator of the Veeam host for the relay | `VEEAM_USERNAME` / `VEEAM_PASSWORD` | ❌ |
 | `VEEAM_LOOPBACK_ADAPTER` | Dedicated loopback adapter on the Veeam host for the relay | `vmop-e2e-loopback` | ❌ |
+| `E2E_VDS_MULTI_PORTGROUP_IDS` | Comma-separated portgroup MoIDs (e.g. `dvportgroup-656,dvportgroup-659`) for the VDS multi-portgroup network specs, which create a VDN backed by them. For a meaningful test, use portgroups that are each available only on some of the namespace's zone clusters. | Unset (specs skip) | ❌ |
 | `FLEX_UPGRADE_PHASE` | `prepare` creates the legacy Flex VM Classes fixtures; `verify` checks them after the external operator upgrade | Unset | ❌ |
 | `FLEX_UPGRADE_RUN_ID` | Unique DNS label used for fixture names and the cross-run checkpoint; must be identical in both phases | Unset | ❌ |
 

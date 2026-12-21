@@ -7,6 +7,7 @@ package virtualmachine
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -16,6 +17,7 @@ import (
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/types"
 
+	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -329,4 +331,176 @@ func expectExternalInterfaceReleased(
 	Consistently(expectReleased,
 		config.GetIntervals("default", "consistent-virtual-machine-network-interface")...).Should(Succeed(),
 		"external network interface %s should stay released", netIf.GetName())
+}
+
+const (
+	// vmInterfaceNameLabel is the label VM Operator puts on a network
+	// interface CR to identify the VM interface it backs.
+	vmInterfaceNameLabel = "vmoperator.vmware.com/vm-interface-name"
+
+	// multiPortGroupIDsEnv names the environment variable that lists, comma
+	// separated, the portgroup MoIDs used to create a VDS network backed by
+	// more than one portgroup. The multi-portgroup specs skip when it lists
+	// fewer than two portgroups.
+	multiPortGroupIDsEnv = "E2E_VDS_MULTI_PORTGROUP_IDS"
+)
+
+// multiPortGroupIDs returns the portgroup MoIDs listed in multiPortGroupIDsEnv.
+func multiPortGroupIDs() []string {
+	var ids []string
+	for _, id := range strings.Split(os.Getenv(multiPortGroupIDsEnv), ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// createMultiPortGroupNetwork has a privileged user create a VDS network
+// backed by the given portgroups, and a Network in the namespace that refers
+// to it. Both are deleted when the spec ends. It returns the Network's name.
+func createMultiPortGroupNetwork(
+	ctx context.Context,
+	adminClient ctrlclient.Client,
+	namespace, name string,
+	portGroupIDs []string) string {
+
+	GinkgoHelper()
+
+	vdn := &netopv1alpha1.VSphereDistributedNetwork{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name,
+		},
+		Spec: netopv1alpha1.VSphereDistributedNetworkSpec{
+			PortGroupID:  portGroupIDs[0],
+			PortGroupIDs: portGroupIDs,
+			// The specs check the portgroup selection, not the guest
+			// network, so the network does not need an IP pool.
+			IPAssignmentMode: netopv1alpha1.IPAssignmentModeNone,
+		},
+	}
+	network := &netopv1alpha1.Network{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      name,
+		},
+		Spec: netopv1alpha1.NetworkSpec{
+			Type: netopv1alpha1.NetworkTypeVDS,
+			ProviderRef: netopv1alpha1.NetworkProviderReference{
+				APIGroup:   netopv1alpha1.GroupName,
+				APIVersion: netopv1alpha1.SchemeGroupVersion.Version,
+				Kind:       "VSphereDistributedNetwork",
+				Name:       vdn.Name,
+			},
+		},
+	}
+
+	Expect(adminClient.Create(ctx, vdn)).To(Succeed(), "failed to create VSphereDistributedNetwork %s", vdn.Name)
+	DeferCleanup(func(ctx context.Context) {
+		Expect(ctrlclient.IgnoreNotFound(adminClient.Delete(ctx, vdn))).To(Succeed(),
+			"failed to delete VSphereDistributedNetwork %s", vdn.Name)
+	})
+
+	Expect(adminClient.Create(ctx, network)).To(Succeed(), "failed to create Network %s", network.Name)
+	DeferCleanup(func(ctx context.Context) {
+		Expect(ctrlclient.IgnoreNotFound(adminClient.Delete(ctx, network))).To(Succeed(),
+			"failed to delete Network %s", network.Name)
+	})
+
+	return network.Name
+}
+
+// getVMNetworkInterface returns the VDS network interface CR that backs the
+// named interface of the VM.
+func getVMNetworkInterface(
+	ctx context.Context,
+	client ctrlclient.Client,
+	namespace, vmName, interfaceName string) (*netopv1alpha1.NetworkInterface, error) {
+
+	list := &netopv1alpha1.NetworkInterfaceList{}
+	if err := client.List(ctx, list,
+		ctrlclient.InNamespace(namespace),
+		ctrlclient.MatchingLabels{
+			vmNameLabel:          vmName,
+			vmInterfaceNameLabel: interfaceName,
+		}); err != nil {
+		return nil, fmt.Errorf("failed to list network interfaces: %w", err)
+	}
+	if len(list.Items) != 1 {
+		return nil, fmt.Errorf("expected one network interface for %s/%s, got %d",
+			vmName, interfaceName, len(list.Items))
+	}
+
+	return &list.Items[0], nil
+}
+
+// expectInterfaceBoundOnVMCluster waits for the VM interface's network
+// interface CR to be bound to one of the portgroups, and checks that VM
+// Operator asked for a portgroup on the VM's cluster, that the portgroup is
+// available on the VM's host, and that an EthernetCard of the VM is backed by
+// it. It returns the bound portgroup and the VM's cluster.
+func expectInterfaceBoundOnVMCluster(
+	ctx context.Context,
+	config *e2eConfig.E2EConfig,
+	client ctrlclient.Client,
+	propCollector *property.Collector,
+	vmMoRef types.ManagedObjectReference,
+	namespace, vmName, interfaceName string,
+	portGroupIDs []string) (string, string) {
+
+	GinkgoHelper()
+
+	var portGroupID, clusterMoID string
+
+	Eventually(func(g Gomega) {
+		netIf, err := getVMNetworkInterface(ctx, client, namespace, vmName, interfaceName)
+		g.Expect(err).ToNot(HaveOccurred(), "failed to get network interface")
+
+		var ready bool
+		for _, c := range netIf.Status.Conditions {
+			if c.Type == netopv1alpha1.NetworkInterfaceReady && c.Status == corev1.ConditionTrue {
+				ready = true
+			}
+		}
+		g.Expect(ready).To(BeTrue(), "network interface %s should be ready", netIf.Name)
+		g.Expect(portGroupIDs).To(ContainElement(netIf.Status.NetworkID),
+			"network interface %s should be bound to one of the network's portgroups", netIf.Name)
+
+		var vmMO mo.VirtualMachine
+		g.Expect(propCollector.RetrieveOne(ctx, vmMoRef, []string{"runtime.host"}, &vmMO)).To(Succeed(),
+			"failed to get host of VM %s", vmMoRef.Value)
+		g.Expect(vmMO.Runtime.Host).ToNot(BeNil(), "VM %s has no host", vmMoRef.Value)
+
+		var hostMO mo.HostSystem
+		g.Expect(propCollector.RetrieveOne(ctx, *vmMO.Runtime.Host, []string{"parent"}, &hostMO)).To(Succeed(),
+			"failed to get cluster of host %s", vmMO.Runtime.Host.Value)
+		g.Expect(hostMO.Parent).ToNot(BeNil(), "host %s has no parent", vmMO.Runtime.Host.Value)
+
+		g.Expect(netIf.Spec.Filter).ToNot(BeNil(), "network interface %s should have a filter", netIf.Name)
+		g.Expect(netIf.Spec.Filter.ClusterMoID).To(Equal(hostMO.Parent.Value),
+			"network interface %s should ask for a portgroup on the VM's cluster", netIf.Name)
+
+		var pgMO mo.DistributedVirtualPortgroup
+		pgRef := types.ManagedObjectReference{Type: "DistributedVirtualPortgroup", Value: netIf.Status.NetworkID}
+		g.Expect(propCollector.RetrieveOne(ctx, pgRef, []string{"host"}, &pgMO)).To(Succeed(),
+			"failed to get hosts of portgroup %s", pgRef.Value)
+		g.Expect(pgMO.Host).To(ContainElement(*vmMO.Runtime.Host),
+			"portgroup %s should be available on the VM's host %s", pgRef.Value, vmMO.Runtime.Host.Value)
+
+		cards, err := getEthCards(ctx, propCollector, vmMoRef)
+		g.Expect(err).ToNot(HaveOccurred(), "failed to get EthernetCards")
+		var backed bool
+		for _, c := range cards {
+			backing, ok := c.GetVirtualEthernetCard().Backing.(*types.VirtualEthernetCardDistributedVirtualPortBackingInfo)
+			if ok && backing.Port.PortgroupKey == netIf.Status.NetworkID {
+				backed = true
+			}
+		}
+		g.Expect(backed).To(BeTrue(), "an EthernetCard should be backed by portgroup %s", netIf.Status.NetworkID)
+
+		portGroupID, clusterMoID = netIf.Status.NetworkID, hostMO.Parent.Value
+	}, config.GetIntervals("default", "wait-virtual-machine-resize")...).Should(Succeed(),
+		"interface %s of VM %s should be bound to a portgroup on the VM's cluster", interfaceName, vmName)
+
+	return portGroupID, clusterMoID
 }

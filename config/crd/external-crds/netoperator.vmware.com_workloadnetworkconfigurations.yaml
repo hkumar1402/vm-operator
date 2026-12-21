@@ -66,6 +66,152 @@ spec:
                       description: systemConfiguration holds the provider-specific
                         NNC template for this provider.
                       properties:
+                        nsxTier1Config:
+                          description: |-
+                            nsxTier1Config contains the NSX Tier-1 override configuration.
+                            Applicable when type is nsx-tier1. When absent, the namespace inherits
+                            the cluster-level NSX Container Plugin (NCP) configuration in inherit mode. When present,
+                            the fields here override those cluster-level defaults for this namespace in override mode, and
+                            a dedicated physical NSX Tier-1 Gateway is provisioned for the namespace.
+                            The presence of this field is immutable once the resource is created (it cannot be added if absent at creation, and cannot be removed if present at creation).
+                          properties:
+                            egressCIDRs:
+                              description: |-
+                                egressCIDRs specifies CIDR blocks from which NSX assigns IPs used for
+                                SNAT from container IPs to external IPs. Must not be set when routingMode
+                                is Routed. Required when routingMode is NAT and tier0Gateway or any of
+                                namespaceCIDRs or ingressCIDRs are specified. This field is append-only; existing entries cannot be removed.
+                              items:
+                                maxLength: 64
+                                pattern: ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$
+                                type: string
+                              maxItems: 16
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            ingressCIDRs:
+                              description: |-
+                                ingressCIDRs specifies CIDR blocks from which NSX assigns IP addresses
+                                for Kubernetes Ingresses and Services of type LoadBalancer. These ranges
+                                must not overlap with namespaceCIDRs, egressCIDRs, or other services
+                                running in the datacenter. Required when tier0Gateway or any of
+                                namespaceCIDRs or egressCIDRs are specified. This field is append-only; existing entries cannot be removed.
+                              items:
+                                maxLength: 64
+                                pattern: ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$
+                                type: string
+                              maxItems: 16
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            loadBalancerSize:
+                              description: |-
+                                loadBalancerSize specifies the size of the NSX Load Balancer provisioned
+                                for this namespace. When unset, defaults programmatically to Small.
+                                This field is immutable once set.
+                              enum:
+                              - Small
+                              - Medium
+                              - Large
+                              type: string
+                            namespaceCIDRs:
+                              description: |-
+                                namespaceCIDRs specifies CIDR blocks from which Kubernetes allocates IP
+                                addresses for all workloads (such as Pods and VMs) that attach to the namespace.
+                                These ranges must not overlap with ingressCIDRs, egressCIDRs, or other services running in the datacenter.
+                                Required when tier0Gateway or any of ingressCIDRs or egressCIDRs are
+                                specified. This field is append-only; existing entries cannot be removed.
+                              items:
+                                maxLength: 64
+                                pattern: ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$
+                                type: string
+                              maxItems: 16
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            routingMode:
+                              description: |-
+                                routingMode specifies whether traffic leaving the namespace is NATed.
+                                When set to Routed, egressCIDRs must not be specified. When unset,
+                                defaults to NAT programmatically at the global NSX Container Plugin (NCP) cluster level.
+                                This field is immutable once set.
+                              enum:
+                              - NAT
+                              - Routed
+                              type: string
+                            subnetPrefixLength:
+                              description: |-
+                                subnetPrefixLength is the prefix length of subnets reserved for namespace
+                                segments (e.g., 28 for a /28 subnet). Range: [1, 29]. Values 30, 31, and 32
+                                are invalid because NSX-T/NCP reserves 3 IP addresses (network, gateway,
+                                and broadcast) per logical segment, and the vCenter UI enforces a maximum of 29.
+                                When unset, the cluster-level default from the global NSX Container Plugin (NCP)
+                                configuration is applied. Leaving this field unset allows partial overrides of other parameters.
+                                This field is immutable once set.
+                              format: int32
+                              maximum: 29
+                              minimum: 1
+                              type: integer
+                            tier0Gateway:
+                              description: |-
+                                tier0Gateway is the NSX policy path of the Tier-0 Gateway used for this
+                                namespace (e.g., /infra/tier-0s/<t0-id>). When unset, the cluster-level Tier-0 Gateway from the global NSX Container Plugin (NCP)
+                                configuration is applied. Leaving this field unset allows partial overrides of other parameters.
+                                This field is immutable once set.
+                              maxLength: 2048
+                              minLength: 1
+                              type: string
+                          type: object
+                          x-kubernetes-validations:
+                          - message: egressCIDRs must not be set when routingMode
+                              is Routed
+                            rule: '!has(self.routingMode) || self.routingMode != ''Routed''
+                              || !has(self.egressCIDRs) || self.egressCIDRs.size()
+                              == 0'
+                          - message: namespaceCIDRs must be set when tier0Gateway,
+                              ingressCIDRs, or egressCIDRs are specified
+                            rule: '!((has(self.tier0Gateway) && self.tier0Gateway
+                              != '''') || (has(self.ingressCIDRs) && self.ingressCIDRs.size()
+                              > 0) || (has(self.egressCIDRs) && self.egressCIDRs.size()
+                              > 0)) || (has(self.namespaceCIDRs) && self.namespaceCIDRs.size()
+                              > 0)'
+                          - message: ingressCIDRs must be set when tier0Gateway, namespaceCIDRs,
+                              or egressCIDRs are specified
+                            rule: '!((has(self.tier0Gateway) && self.tier0Gateway
+                              != '''') || (has(self.namespaceCIDRs) && self.namespaceCIDRs.size()
+                              > 0) || (has(self.egressCIDRs) && self.egressCIDRs.size()
+                              > 0)) || (has(self.ingressCIDRs) && self.ingressCIDRs.size()
+                              > 0)'
+                          - message: egressCIDRs must be set when routingMode is NAT
+                              and tier0Gateway, namespaceCIDRs, or ingressCIDRs are
+                              specified
+                            rule: '(!has(self.routingMode) || self.routingMode ==
+                              ''NAT'') && ((has(self.tier0Gateway) && self.tier0Gateway
+                              != '''') || (has(self.namespaceCIDRs) && self.namespaceCIDRs.size()
+                              > 0) || (has(self.ingressCIDRs) && self.ingressCIDRs.size()
+                              > 0)) ? (has(self.egressCIDRs) && self.egressCIDRs.size()
+                              > 0) : true'
+                          - message: tier0Gateway is immutable once set
+                            rule: '!has(oldSelf.tier0Gateway) || self.tier0Gateway
+                              == oldSelf.tier0Gateway'
+                          - message: routingMode is immutable once set
+                            rule: '!has(oldSelf.routingMode) || self.routingMode ==
+                              oldSelf.routingMode'
+                          - message: loadBalancerSize is immutable once set
+                            rule: '!has(oldSelf.loadBalancerSize) || self.loadBalancerSize
+                              == oldSelf.loadBalancerSize'
+                          - message: namespaceCIDRs is append-only; existing entries
+                              cannot be removed
+                            rule: '!has(oldSelf.namespaceCIDRs) || oldSelf.namespaceCIDRs.all(cidr,
+                              self.namespaceCIDRs.exists(c, c == cidr))'
+                          - message: ingressCIDRs is append-only; existing entries
+                              cannot be removed
+                            rule: '!has(oldSelf.ingressCIDRs) || oldSelf.ingressCIDRs.all(cidr,
+                              self.ingressCIDRs.exists(c, c == cidr))'
+                          - message: egressCIDRs is append-only; existing entries
+                              cannot be removed
+                            rule: '!has(oldSelf.egressCIDRs) || oldSelf.egressCIDRs.all(cidr,
+                              self.egressCIDRs.exists(c, c == cidr))'
+                          - message: subnetPrefixLength is immutable once set
+                            rule: '!has(oldSelf.subnetPrefixLength) || self.subnetPrefixLength
+                              == oldSelf.subnetPrefixLength'
                         vpcConfig:
                           description: |-
                             vpcConfig contains the VPC network configuration.
@@ -98,11 +244,15 @@ spec:
                                     This field is append-only; existing entries may not be removed.
                                   items:
                                     maxLength: 64
-                                    pattern: ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$
+                                    pattern: ^((([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2})|([0-9a-fA-F:]+/[0-9]{1,3}))$
                                     type: string
                                   maxItems: 16
                                   type: array
                                   x-kubernetes-list-type: atomic
+                                  x-kubernetes-validations:
+                                  - message: all entries in privateCIDRs must be valid
+                                      CIDRs
+                                    rule: self.all(c, isCIDR(c))
                                 vpcConnectivityProfile:
                                   description: |-
                                     vpcConnectivityProfile is the NSX policy path of the VPC Connectivity
@@ -132,9 +282,17 @@ spec:
                                   cannot be removed
                                 rule: '!has(oldSelf.privateCIDRs) || oldSelf.privateCIDRs.all(cidr,
                                   self.privateCIDRs.exists(c, c == cidr))'
+                            defaultIPv6PrefixLength:
+                              description: |-
+                                defaultIPv6PrefixLength is the default prefix length of IPv6 Namespace Subnets.
+                                When not set, defaults to 64 in the underlying NSX VPC.
+                              format: int32
+                              maximum: 127
+                              minimum: 2
+                              type: integer
                             defaultSubnetSize:
                               description: |-
-                                defaultSubnetSize is the default size of Namespace Subnets, specified as
+                                defaultSubnetSize is the default size of IPv4 Namespace Subnets, specified as
                                 the number of IP addresses. Must be a power of 2 (e.g. 16, 32, 64, 128).
                                 When not set, defaults to 32 (equivalent to a /27 subnet).
                               format: int32
@@ -276,8 +434,10 @@ spec:
                                 resolved by workloads that do not explicitly select a network.
 
                                 The referenced VSphereDistributedNetwork must not have an IP assignment
-                                mode of None; a network with no IP assignment cannot serve as a workload
-                                default.
+                                mode of None for both IPv4 and IPv6; a network with no IP assignment
+                                cannot serve as a workload default. If either IPv4 or IPv6 (or both)
+                                has IP assignment enabled (e.g. staticpool or dhcp), it is valid as a default
+                                network.
 
                                 This field is immutable once set and cannot be removed while Namespaces
                                 are associated with this NamespaceNetworkConfiguration.
@@ -340,9 +500,9 @@ spec:
                   - type
                   type: object
                   x-kubernetes-validations:
-                  - message: only vsphere-distributed and vpc are currently supported;
-                      nsx-tier1 will be introduced in a future version
+                  - message: 'type must be one of: vsphere-distributed, vpc, nsx-tier1'
                     rule: self.type == 'vsphere-distributed' || self.type == 'vpc'
+                      || self.type == 'nsx-tier1'
                   - message: systemConfiguration.vsphereDistributedConfig must be
                       set when type is vsphere-distributed
                     rule: self.type != 'vsphere-distributed' || has(self.systemConfiguration.vsphereDistributedConfig)
@@ -355,6 +515,9 @@ spec:
                   - message: systemConfiguration.vpcConfig may only be set when type
                       is vpc
                     rule: self.type == 'vpc' || !has(self.systemConfiguration.vpcConfig)
+                  - message: systemConfiguration.nsxTier1Config may only be set when
+                      type is nsx-tier1
+                    rule: self.type == 'nsx-tier1' || !has(self.systemConfiguration.nsxTier1Config)
                 maxItems: 3
                 minItems: 1
                 type: array

@@ -48,6 +48,23 @@ spec:
                   If this field is omitted, then it is up to the underlying network
                   provider to surface any information in status.externalID.
                 type: string
+              filter:
+                description: |-
+                  filter constrains which backing network the network provider selects for this network
+                  interface, when the Network is backed by more than one portgroup. If unset and the Network
+                  is backed by more than one portgroup, the NetworkInterface does not become Ready: its Ready
+                  condition is False and its Failure condition has reason AmbiguousPlacement. If unset and the
+                  Network is backed by a single portgroup, that portgroup is used.
+                properties:
+                  clusterMoID:
+                    description: |-
+                      clusterMoID is the managed object ID of the vSphere cluster (for example domain-c8) on which
+                      the selected portgroup must be available. Changing it has no effect once status.networkID
+                      is set.
+                    maxLength: 64
+                    minLength: 1
+                    type: string
+                type: object
               ipFamilyPolicy:
                 description: |-
                   IPFamilyPolicy specifies the IP family policy for this network interface.
@@ -107,11 +124,50 @@ spec:
                 - kind
                 - name
                 type: object
+              requestedIPs:
+                description: |-
+                  requestedIPs is an optional list of specific IP addresses to allocate to this network
+                  interface. At most one IPv4 and one IPv6 address may be requested. When IPFamilyPolicy
+                  is IPv4Only, requestedIPs must only contain IPv4 addresses; when IPFamilyPolicy is
+                  IPv6Only, requestedIPs must only contain IPv6 addresses. If omitted, IP addresses are
+                  allocated automatically.
+
+                  requestedIPs is only honored for IP families whose IP allocation mode on the backing
+                  Network is static pool. If an entry's family uses DHCP, the Network has no IPPool
+                  configured for that family, the entry falls outside every configured IPPool's range, or
+                  the entry is already reserved by another IPAM consumer, the NetworkInterface fails to
+                  become Ready (Failure condition reason CannotAllocIP).
+                items:
+                  maxLength: 39
+                  minLength: 3
+                  type: string
+                  x-kubernetes-validations:
+                  - message: each requestedIP must be a valid IPv4 or IPv6 address
+                    rule: isIP(self)
+                maxItems: 2
+                type: array
+                x-kubernetes-list-type: atomic
+                x-kubernetes-validations:
+                - message: requestedIPs must not contain two addresses of the same
+                    IP family
+                  rule: '!self.all(x, isIP(x)) || size(self) <= 1 || ip(self[0]).family()
+                    != ip(self[1]).family()'
               type:
                 description: Type is the type of NetworkInterface. Supported values
                   are vmxnet3.
                 type: string
             type: object
+            x-kubernetes-validations:
+            - message: requestedIPs must only contain IPv4 addresses when ipFamilyPolicy
+                is IPv4Only
+              rule: '!has(self.ipFamilyPolicy) || self.ipFamilyPolicy != ''IPv4Only''
+                || !has(self.requestedIPs) || self.requestedIPs.all(x, !isIP(x) ||
+                ip(x).family() == 4)'
+            - message: requestedIPs must only contain IPv6 addresses when ipFamilyPolicy
+                is IPv6Only
+              rule: '!has(self.ipFamilyPolicy) || self.ipFamilyPolicy != ''IPv6Only''
+                || !has(self.requestedIPs) || self.requestedIPs.all(x, !isIP(x) ||
+                ip(x).family() == 6)'
           status:
             description: |-
               NetworkInterfaceStatus defines the observed state of NetworkInterface.

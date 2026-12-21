@@ -16,9 +16,12 @@ import (
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/types"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	capiutil "sigs.k8s.io/cluster-api/util"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+
+	netopv1alpha1 "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 
 	vmopv1a2 "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 	vmopv1 "github.com/vmware-tanzu/vm-operator/api/v1alpha6"
@@ -548,6 +551,153 @@ func VMNetworkSpec(ctx context.Context, inputGetter func() VMNetworkSpecInput) {
 			}, config.GetIntervals("default", "wait-virtual-machine-resize")...).Should(
 				MatchError(ContainSubstring("only privileged users may set an external network interface")),
 				"non-privileged user should not be able to set an external network interface")
+		})
+	})
+
+	Context("VDS networks backed by multiple portgroups", Label("experimental"), func() {
+		var (
+			portGroupIDs  []string
+			networkName   string
+			propCollector *property.Collector
+		)
+
+		BeforeEach(func() {
+			if !framework.NetworkTopologyIs(config.InfraConfig.NetworkingTopology, consts.VDS) {
+				Skip("Test requires VDS networking")
+			}
+			portGroupIDs = multiPortGroupIDs()
+			if len(portGroupIDs) < 2 {
+				Skip(fmt.Sprintf("Test requires %s to list at least two portgroups", multiPortGroupIDsEnv))
+			}
+
+			// Only privileged users may create VDS networks.
+			adminProxy, err := input.ClusterProxy.(*common.VMServiceClusterProxy).NewAdminClusterProxy(ctx)
+			Expect(err).ToNot(HaveOccurred(), "failed to create admin cluster proxy")
+			DeferCleanup(adminProxy.Dispose)
+			adminClient, err := adminProxy.GetAdminClient()
+			Expect(err).ToNot(HaveOccurred(), "failed to get admin client")
+
+			networkName = createMultiPortGroupNetwork(ctx, adminClient, input.WCPNamespaceName, vmName+"-mpg", portGroupIDs)
+
+			vCenterClient := vcenter.NewVimClientFromKubeconfigWithLogout(ctx, clusterProxy.GetKubeconfigPath())
+			propCollector = property.DefaultCollector(vCenterClient)
+		})
+
+		It("Should create a VirtualMachine in each zone with its NIC on a portgroup of the VM's cluster", func() {
+			zoneList, err := wcp.ListZonesByNamespace(ctx, svClusterClient, input.WCPNamespaceName)
+			Expect(err).ToNot(HaveOccurred(), "failed to list zones of namespace %s", input.WCPNamespaceName)
+			Expect(zoneList.Items).ToNot(BeEmpty(), "namespace %s has no zones", input.WCPNamespaceName)
+
+			for i, zone := range zoneList.Items {
+				zoneVMName := fmt.Sprintf("%s-%d", vmName, i)
+
+				By(fmt.Sprintf("Create VM %s in zone %s on the multi-portgroup network", zoneVMName, zone.Name))
+				vm := &vmopv1.VirtualMachine{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: input.WCPNamespaceName,
+						Name:      zoneVMName,
+						Labels:    map[string]string{corev1.LabelTopologyZone: zone.Name},
+					},
+					Spec: vmopv1.VirtualMachineSpec{
+						ImageName:    linuxVMIName,
+						ClassName:    clusterResources.VMClassName,
+						StorageClass: clusterResources.StorageClassName,
+						PowerState:   vmopv1.VirtualMachinePowerStateOff,
+						Network: &vmopv1.VirtualMachineNetworkSpec{
+							Interfaces: []vmopv1.VirtualMachineNetworkInterfaceSpec{
+								{
+									Name: "eth0",
+									Network: &vmopv1common.PartialObjectRef{
+										TypeMeta: metav1.TypeMeta{
+											APIVersion: netopv1alpha1.SchemeGroupVersion.String(),
+											Kind:       "Network",
+										},
+										Name: networkName,
+									},
+								},
+							},
+						},
+					},
+				}
+				vmoperator.CreateVirtualMachine(ctx, config, clusterProxy, vm, false)
+
+				moRef := vmoperator.WaitForVirtualMachineMoRef(ctx, config, svClusterClient, input.WCPNamespaceName, zoneVMName)
+				vmoperator.WaitOnVirtualMachineCondition(ctx, config, svClusterClient, input.WCPNamespaceName, zoneVMName,
+					metav1.Condition{
+						Type:   vmopv1.VirtualMachineConditionNetworkReady,
+						Status: metav1.ConditionTrue,
+					})
+				vmoperator.WaitForVirtualMachineZone(ctx, config, svClusterClient, input.WCPNamespaceName, zone.Name, zoneVMName)
+
+				By("NIC should be bound to a portgroup that is available on the VM's cluster")
+				portGroupID, clusterMoID := expectInterfaceBoundOnVMCluster(ctx, config, svClusterClient, propCollector, moRef,
+					input.WCPNamespaceName, zoneVMName, "eth0", portGroupIDs)
+				GinkgoWriter.Printf("VM %s in zone %s is on cluster %s with portgroup %s\n",
+					zoneVMName, zone.Name, clusterMoID, portGroupID)
+			}
+		})
+
+		It("Should add a NIC on the multi-portgroup network to a powered off VirtualMachine", func() {
+			skipper.SkipUnlessSupervisorCapabilityEnabled(config.SupervisorCapabilities, consts.MutableNetworksCapabilityName)
+
+			vm := &vmopv1.VirtualMachine{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: input.WCPNamespaceName,
+					Name:      vmName,
+				},
+				Spec: vmopv1.VirtualMachineSpec{
+					ImageName:    linuxVMIName,
+					ClassName:    clusterResources.VMClassName,
+					StorageClass: clusterResources.StorageClassName,
+					PowerState:   vmopv1.VirtualMachinePowerStateOff,
+				},
+			}
+			vmoperator.CreateVirtualMachine(ctx, config, clusterProxy, vm, false)
+
+			moRef := vmoperator.WaitForVirtualMachineMoRef(ctx, config, svClusterClient, input.WCPNamespaceName, vmName)
+			expectEthCards(ctx, config, propCollector, moRef, false)
+
+			By("Add a second network interface on the multi-portgroup network to VM Spec")
+			Expect(vmoperator.PatchVirtualMachineWithRetry(ctx, svClusterClient, input.WCPNamespaceName, vmName,
+				func(vm *vmopv1.VirtualMachine) error {
+					if vm.Spec.Network == nil {
+						return fmt.Errorf("VM should have a network spec")
+					}
+
+					// The patch may be retried against a freshly fetched VM, so
+					// adding the interface has to be idempotent.
+					for _, iface := range vm.Spec.Network.Interfaces {
+						if iface.Name == "eth1" {
+							return nil
+						}
+					}
+
+					vm.Spec.Network.Interfaces = append(vm.Spec.Network.Interfaces,
+						vmopv1.VirtualMachineNetworkInterfaceSpec{
+							Name: "eth1",
+							Network: &vmopv1common.PartialObjectRef{
+								TypeMeta: metav1.TypeMeta{
+									APIVersion: netopv1alpha1.SchemeGroupVersion.String(),
+									Kind:       "Network",
+								},
+								Name: networkName,
+							},
+						})
+					return nil
+				},
+				ctrlclient.MergeFromWithOptimisticLock{})).To(Succeed(),
+				"failed to add a network interface to VirtualMachine %s", vmName)
+
+			By("New NIC should be bound to a portgroup that is available on the VM's cluster")
+			Eventually(func(g Gomega) {
+				cards, err := getEthCards(ctx, propCollector, moRef)
+				g.Expect(err).ToNot(HaveOccurred(), "failed to get EthernetCards")
+				g.Expect(cards).To(HaveLen(2), "VM should have two EthernetCards")
+			}, config.GetIntervals("default", "wait-virtual-machine-resize")...).Should(Succeed(),
+				"VM reconfigured with second EthernetCard")
+			portGroupID, clusterMoID := expectInterfaceBoundOnVMCluster(ctx, config, svClusterClient, propCollector, moRef,
+				input.WCPNamespaceName, vmName, "eth1", portGroupIDs)
+			GinkgoWriter.Printf("VM %s is on cluster %s with eth1 on portgroup %s\n", vmName, clusterMoID, portGroupID)
 		})
 	})
 }

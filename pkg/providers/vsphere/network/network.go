@@ -86,6 +86,15 @@ type Device struct {
 	// spec.network.interfaces[].unitNumber. Nil when unset or when the
 	// VMNetworkUnitNumbers feature is disabled.
 	UnitNumber *int32
+
+	// PendingPlacement is true when the interface's backing network cannot
+	// be chosen until the VM's cluster is known. Backing, NetworkID, and
+	// ExternalID are unset. Only returned by CreateNetworkDevices.
+	PendingPlacement bool
+	// PendingMessage is the network provider's failure reason and message
+	// for a pending interface, such as "NoCandidateNetwork: ...". It is
+	// empty when the provider reports AmbiguousPlacement.
+	PendingMessage string
 }
 
 // ObjectName returns the name of the network interface CR backing this
@@ -107,6 +116,11 @@ const (
 
 	// vpcIgnoreMacAddr is the empty MAC address that VPC returns that we will ignore.
 	vpcIgnoreMacAddr = "00:00:00:00:00:00"
+
+	// ReasonPendingPlacement is the VM NetworkReady condition reason used when
+	// at least one interface is waiting for placement to select the VM's
+	// cluster before its backing network can be chosen.
+	ReasonPendingPlacement = "PendingPlacement"
 )
 
 var (
@@ -172,7 +186,9 @@ func CreateNetworkDevices(
 		case interfaceSpec.ExternalRef != nil:
 			obj, err = getExternalNetworkInterface(ctx, vm, client, group, interfaceSpec)
 		case group == netopv1alpha1.SchemeGroupVersion.Group:
-			obj, err = createNetOPNetworkInterface(ctx, vm, client, interfaceSpec)
+			// The cluster is not known before placement, so never set or
+			// clear the cluster filter here.
+			obj, err = createNetOPNetworkInterface(ctx, vm, client, interfaceSpec, "")
 		case group == ncpv1alpha1.SchemeGroupVersion.Group:
 			obj, err = createNCPNetworkInterface(ctx, vm, client, interfaceSpec)
 		case group == vpcv1alpha1.SchemeGroupVersion.Group:
@@ -207,7 +223,11 @@ func CreateNetworkDevices(
 
 		switch ifaceCR := obj.(type) {
 		case *netopv1alpha1.NetworkInterface:
-			dev, err = getNetOPNetworkInterfaceDevice(ctx, vimClient, ifaceCR, nil, interfaceSpec)
+			// Only interfaces that VM Operator manages may be pending
+			// placement. The owner of an external interface sets its spec.
+			allowPending := interfaceSpec.ExternalRef == nil
+			dev, err = getNetOPNetworkInterfaceDevice(
+				ctx, vimClient, ifaceCR, nil, interfaceSpec, allowPending)
 		case *ncpv1alpha1.VirtualNetworkInterface:
 			dev, err = getNCPNetworkInterfaceDevice(ctx, vimClient, nil, ifaceCR, interfaceSpec)
 		case *vpcv1alpha1.SubnetPort:
@@ -266,18 +286,41 @@ func getNetworkInterfaceAPIGroup(
 	return gv.Group, nil
 }
 
+// getNetOPNetworkInterfaceDevice returns the Device for a NetOP
+// NetworkInterface. When allowPending is true and the interface cannot be bound
+// until the VM's cluster is known, it returns a Device with PendingPlacement
+// set instead of an error.
 func getNetOPNetworkInterfaceDevice(
 	ctx context.Context,
 	vimClient *vim25.Client,
 	netIf *netopv1alpha1.NetworkInterface,
 	clusterMoRef *vimtypes.ManagedObjectReference,
-	interfaceSpec vmopv1.VirtualMachineNetworkInterfaceSpec) (Device, error) {
+	interfaceSpec vmopv1.VirtualMachineNetworkInterfaceSpec,
+	allowPending bool) (Device, error) {
 
 	var dev Device
 
 	readyCond := findNetOPCondition(netIf, netopv1alpha1.NetworkInterfaceReady)
 	if readyCond == nil || readyCond.Status != corev1.ConditionTrue {
 		failCond := findNetOPCondition(netIf, netopv1alpha1.NetworkInterfaceFailure)
+
+		if allowPending && isPendingPlacement(netIf, failCond) {
+			var pendingMsg string
+			if failCond != nil && failCond.Status == corev1.ConditionTrue &&
+				failCond.Reason != netopv1alpha1.NetworkInterfaceFailureReasonAmbiguousPlacement {
+				pendingMsg = fmt.Sprintf("%s: %s", failCond.Reason, failCond.Message)
+			}
+
+			return Device{
+				ProviderType:     pkgcfg.NetworkProviderTypeVDS,
+				InterfaceObj:     netIf,
+				InterfaceName:    interfaceSpec.Name,
+				MacAddress:       strings.ToLower(interfaceSpec.MACAddr),
+				PendingPlacement: true,
+				PendingMessage:   pendingMsg,
+			}, nil
+		}
+
 		if failCond != nil && failCond.Status == corev1.ConditionTrue {
 			return dev, fmt.Errorf("%w: failure - %s: %s", ErrNetworkInterfaceNotReady,
 				failCond.Reason, failCond.Message)
@@ -316,6 +359,120 @@ func getNetOPNetworkInterfaceDevice(
 		MacAddress:    strings.ToLower(macAddress),
 		ExternalID:    netIf.Status.ExternalID,
 	}, nil
+}
+
+// isPendingPlacement returns true if the NetworkInterface is not bound to a
+// backing network and needs the VM's cluster before it can be. That is the case
+// when the network provider reports AmbiguousPlacement, or when VM Operator has
+// already set the cluster filter and the provider has not bound the interface
+// yet (including when it reports NoCandidateNetwork). failCond is the
+// interface's Failure condition, or nil if it has none.
+func isPendingPlacement(
+	netIf *netopv1alpha1.NetworkInterface,
+	failCond *netopv1alpha1.NetworkInterfaceCondition) bool {
+
+	if netIf.Status.NetworkID != "" {
+		return false
+	}
+
+	if f := netIf.Spec.Filter; f != nil && f.ClusterMoID != "" {
+		return true
+	}
+
+	return failCond != nil && failCond.Status == corev1.ConditionTrue &&
+		failCond.Reason == netopv1alpha1.NetworkInterfaceFailureReasonAmbiguousPlacement
+}
+
+// setNetOPClusterFilter sets spec.filter.clusterMoID on the NetworkInterface
+// when clusterMoID is not empty and the interface is not yet bound to a backing
+// network. A bound interface is never changed, and the filter is never cleared.
+func setNetOPClusterFilter(
+	netIf *netopv1alpha1.NetworkInterface,
+	clusterMoID string) {
+
+	if clusterMoID == "" || netIf.Status.NetworkID != "" {
+		return
+	}
+
+	if f := netIf.Spec.Filter; f != nil && f.ClusterMoID == clusterMoID {
+		return
+	}
+
+	netIf.Spec.Filter = &netopv1alpha1.NetworkInterfaceFilter{
+		ClusterMoID: clusterMoID,
+	}
+}
+
+// PendingPlacementMessage returns a message describing the devices that are
+// pending placement, or "" if there are none.
+func PendingPlacementMessage(devices []Device) string {
+	var msgs []string
+	for _, dev := range devices {
+		if !dev.PendingPlacement {
+			continue
+		}
+		msg := fmt.Sprintf("interface %q waiting for placement to select a cluster", dev.InterfaceName)
+		if dev.PendingMessage != "" {
+			msg += ": " + dev.PendingMessage
+		}
+		msgs = append(msgs, msg)
+	}
+	return strings.Join(msgs, "; ")
+}
+
+// BindPendingNetworkInterfaces sets the cluster filter on the NetworkInterface
+// of every device that is pending placement, so the network provider can select
+// the backing network for that cluster. A filter that is already set is never
+// changed, even when clusterMoID differs: each attempt runs placement again,
+// and moving the filter while the provider is binding the interface would make
+// it start over. It returns an error that wraps ErrNetworkInterfaceNotReady if
+// any device is pending, since its backing network is not known until the
+// provider binds the interface. The caller relies on the NetworkInterface
+// watch to be re-triggered when that happens.
+func BindPendingNetworkInterfaces(
+	ctx context.Context,
+	client ctrlclient.Client,
+	devices []Device,
+	clusterMoID string) error {
+
+	var errs []error
+
+	for _, dev := range devices {
+		if !dev.PendingPlacement {
+			continue
+		}
+
+		if clusterMoID == "" {
+			return errors.New("cluster is required to bind network interfaces")
+		}
+
+		netIf, ok := dev.InterfaceObj.(*netopv1alpha1.NetworkInterface)
+		if !ok || netIf == nil {
+			errs = append(errs, fmt.Errorf("interface %q: unexpected network interface type %T",
+				dev.InterfaceName, dev.InterfaceObj))
+			continue
+		}
+
+		if f := netIf.Spec.Filter; f == nil || f.ClusterMoID == "" {
+			base := netIf.DeepCopy()
+			setNetOPClusterFilter(netIf, clusterMoID)
+			if err := client.Patch(ctx, netIf, ctrlclient.MergeFrom(base)); err != nil {
+				errs = append(errs, fmt.Errorf("interface %q: failed to set cluster %s on network interface %s: %w",
+					dev.InterfaceName, clusterMoID, netIf.Name, err))
+				continue
+			}
+		}
+
+		msg := fmt.Sprintf("waiting for the network provider to select a backing network on cluster %s",
+			netIf.Spec.Filter.ClusterMoID)
+		if dev.PendingMessage != "" {
+			msg += ": " + dev.PendingMessage
+		}
+		errs = append(errs, fmt.Errorf("interface %q: %w: %s",
+			dev.InterfaceName, ErrNetworkInterfaceNotReady, msg))
+	}
+
+	return errors.Join(errs...)
 }
 
 func getNCPNetworkInterfaceDevice(
@@ -676,11 +833,15 @@ func NetOPCRName(vmName, networkName, interfaceName string, isV1A1 bool) string 
 	return name
 }
 
+// createNetOPNetworkInterface creates or patches the NetOP NetworkInterface for
+// the interface spec. When clusterMoID is not empty, it is set as the cluster
+// filter on an interface that is not yet bound to a backing network.
 func createNetOPNetworkInterface(
 	ctx context.Context,
 	vm *vmopv1.VirtualMachine,
 	client ctrlclient.Client,
-	interfaceSpec vmopv1.VirtualMachineNetworkInterfaceSpec) (
+	interfaceSpec vmopv1.VirtualMachineNetworkInterfaceSpec,
+	clusterMoID string) (
 	*netopv1alpha1.NetworkInterface, error) {
 
 	var networkName string
@@ -735,6 +896,8 @@ func createNetOPNetworkInterface(
 			netIf.Spec.IPFamilyPolicy = IPAMModesToNetOPInterfaceIPFamilyPolicy(interfaceSpec.IPAMModes)
 		}
 
+		setNetOPClusterFilter(netIf, clusterMoID)
+
 		return nil
 	})
 
@@ -749,12 +912,17 @@ func createAndWaitNetOPNetworkInterface(
 	interfaceSpec vmopv1.VirtualMachineNetworkInterfaceSpec,
 ) (Device, error) {
 
-	netIf, err := createNetOPNetworkInterface(vmCtx, vmCtx.VM, client, interfaceSpec)
+	var clusterMoID string
+	if clusterMoRef != nil {
+		clusterMoID = clusterMoRef.Value
+	}
+
+	netIf, err := createNetOPNetworkInterface(vmCtx, vmCtx.VM, client, interfaceSpec, clusterMoID)
 	if err != nil {
 		return Device{}, err
 	}
 
-	dev, err := getNetOPNetworkInterfaceDevice(vmCtx, vimClient, netIf, clusterMoRef, interfaceSpec)
+	dev, err := getNetOPNetworkInterfaceDevice(vmCtx, vimClient, netIf, clusterMoRef, interfaceSpec, false)
 	if err != nil {
 		if errors.Is(err, ErrNetworkInterfaceNotReady) {
 			netIf, err = waitForReadyNetworkInterface(vmCtx, client, netIf.Name)
@@ -763,7 +931,7 @@ func createAndWaitNetOPNetworkInterface(
 			return Device{}, err
 		}
 
-		dev, err = getNetOPNetworkInterfaceDevice(vmCtx, vimClient, netIf, clusterMoRef, interfaceSpec)
+		dev, err = getNetOPNetworkInterfaceDevice(vmCtx, vimClient, netIf, clusterMoRef, interfaceSpec, false)
 		if err != nil {
 			return Device{}, err
 		}

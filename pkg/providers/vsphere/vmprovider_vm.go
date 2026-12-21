@@ -831,6 +831,10 @@ func (vs *vSphereVMProvider) getCreateArgs(
 		return nil, err
 	}
 
+	if err := vs.vmCreateBindNetworkInterfaces(vmCtx, createArgs); err != nil {
+		return nil, err
+	}
+
 	if pkgcfg.FromContext(vmCtx).Features.FastDeploy {
 		if err := vs.vmCreateGetSourceFilePaths(vmCtx, vcClient, createArgs); err != nil {
 			return nil, err
@@ -1918,6 +1922,10 @@ func (vs *vSphereVMProvider) vmCreateDoPlacement(
 		return err
 	}
 
+	// An interface that is pending placement has no backing network until the
+	// VM's cluster is known, so leave its NIC out of the placement request.
+	pkgutil.RemoveDevicesFromConfigSpec(&placementConfigSpec, network.IsPendingEthCard)
+
 	pvcZones, err := kubeutil.GetPVCZoneConstraints(
 		createArgs.Storage.StorageClasses,
 		createArgs.Storage.PVCs)
@@ -2685,13 +2693,48 @@ func (vs *vSphereVMProvider) vmCreateDoNetworking(
 
 	if len(devices) > 0 {
 		createArgs.NetworkDevices = devices
-		pkgcond.MarkTrue(vmCtx.VM, vmopv1.VirtualMachineConditionNetworkReady)
+		if msg := network.PendingPlacementMessage(devices); msg != "" {
+			pkgcond.MarkFalse(vmCtx.VM, vmopv1.VirtualMachineConditionNetworkReady,
+				network.ReasonPendingPlacement, "%s", msg)
+		} else {
+			pkgcond.MarkTrue(vmCtx.VM, vmopv1.VirtualMachineConditionNetworkReady)
+		}
 	} else {
 		// Either no network interfaces or marked as disabled. Historically, we have
 		// removed the network ready condition to indicate there is no networking.
 		pkgcond.Delete(vmCtx.VM, vmopv1.VirtualMachineConditionNetworkReady)
 	}
 
+	return nil
+}
+
+// vmCreateBindNetworkInterfaces runs once placement has selected the VM's
+// cluster. It sets that cluster on every interface that is pending placement,
+// and returns a not ready error if there are any, since their backing networks
+// are not known until the network provider binds them. The NetworkInterface
+// watch requeues the VM once that happens. A bound backing network that is not
+// available on the selected cluster is not checked here: vCenter fails the
+// create with a CannotAccessNetwork fault in that case.
+func (vs *vSphereVMProvider) vmCreateBindNetworkInterfaces(
+	vmCtx pkgctx.VirtualMachineContext,
+	createArgs *VMCreateArgs) error {
+
+	if len(createArgs.NetworkDevices) == 0 {
+		return nil
+	}
+
+	if err := network.BindPendingNetworkInterfaces(
+		vmCtx,
+		vs.k8sClient,
+		createArgs.NetworkDevices,
+		createArgs.ClusterMoRef.Value); err != nil {
+
+		pkgcond.MarkError(vmCtx.VM, vmopv1.VirtualMachineConditionNetworkReady,
+			"NotReady", err)
+		return err
+	}
+
+	pkgcond.MarkTrue(vmCtx.VM, vmopv1.VirtualMachineConditionNetworkReady)
 	return nil
 }
 

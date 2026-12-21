@@ -29,16 +29,16 @@ import (
 )
 
 // CreateVirtualEthernetCard creates a new VirtualEthernetCard based on the Device
-// and the InterfaceSpec.
+// and the InterfaceSpec. The card has no backing when the Device is pending
+// placement.
 func CreateVirtualEthernetCard(
 	ctx context.Context,
 	dev Device,
 	interfaceSpec vmopv1.VirtualMachineNetworkInterfaceSpec) (vimtypes.BaseVirtualDevice, error) {
 
-	backing, err := dev.Backing.EthernetCardBackingInfo(ctx)
+	backing, err := ethernetCardBackingInfo(ctx, dev)
 	if err != nil {
-		return nil, fmt.Errorf("unable to get Ethernet card backing info for network ID %s (%s): %w",
-			dev.NetworkID, dev.Backing.Reference().Value, err)
+		return nil, err
 	}
 
 	var cardType string
@@ -50,8 +50,8 @@ func CreateVirtualEthernetCard(
 
 	ethDev, err := object.EthernetCardTypes().CreateEthernetCard(cardType, backing)
 	if err != nil {
-		return nil, fmt.Errorf("unable to create Ethernet card for backing %s: %w",
-			dev.Backing.Reference().Value, err)
+		return nil, fmt.Errorf("unable to create Ethernet card for network ID %s: %w",
+			dev.NetworkID, err)
 	}
 
 	ethCard := ethDev.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard()
@@ -75,16 +75,17 @@ func CreateVirtualEthernetCard(
 }
 
 // UpdateVMClassEthCardFromDevice applies a Device to an existing Ethernet card
-// from the class ConfigSpec. This is used only during VM create.
+// from the class ConfigSpec. This is used only during VM create. When the
+// Device is pending placement, the card's backing is cleared so that no
+// class-supplied backing is used.
 func UpdateVMClassEthCardFromDevice(
 	ctx context.Context,
 	dev Device,
 	ethCard *vimtypes.VirtualEthernetCard) error {
 
-	backing, err := dev.Backing.EthernetCardBackingInfo(ctx)
+	backing, err := ethernetCardBackingInfo(ctx, dev)
 	if err != nil {
-		return fmt.Errorf("unable to get Ethernet card backing info for network ID %s (%s): %w",
-			dev.NetworkID, dev.Backing.Reference().Value, err)
+		return err
 	}
 
 	ethCard.Backing = backing
@@ -102,6 +103,40 @@ func UpdateVMClassEthCardFromDevice(
 	}
 
 	return nil
+}
+
+// ethernetCardBackingInfo returns the Ethernet card backing for the Device, or
+// nil when the Device is pending placement.
+func ethernetCardBackingInfo(
+	ctx context.Context,
+	dev Device) (vimtypes.BaseVirtualDeviceBackingInfo, error) {
+
+	if dev.PendingPlacement {
+		return nil, nil
+	}
+
+	if dev.Backing == nil {
+		return nil, fmt.Errorf("network ID %s has no backing", dev.NetworkID)
+	}
+
+	backing, err := dev.Backing.EthernetCardBackingInfo(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("unable to get Ethernet card backing info for network ID %s (%s): %w",
+			dev.NetworkID, dev.Backing.Reference().Value, err)
+	}
+
+	return backing, nil
+}
+
+// IsPendingEthCard returns true if the device is an Ethernet card with no
+// backing. During VM create, only cards for interfaces that are pending
+// placement have no backing.
+func IsPendingEthCard(dev vimtypes.BaseVirtualDevice) bool {
+	bEthCard, ok := dev.(vimtypes.BaseVirtualEthernetCard)
+	if !ok {
+		return false
+	}
+	return bEthCard.GetVirtualEthernetCard().Backing == nil
 }
 
 // MapEthernetDevicesToSpecIdx maps the VM's Ethernet cards to the corresponding entry
